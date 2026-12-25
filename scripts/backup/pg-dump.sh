@@ -1,60 +1,48 @@
 #!/usr/bin/env bash
-# Phase 7 — daily Postgres logical dump → GCS.
-# Runs ON THE VM via cron at 03:00 UTC. Impersonates backup-sa (append-only).
+# Nightly Postgres dump, streamed to the backup bucket without touching the host's disk.
+# Runs on the prod host from cron at 03:00 UTC (see install-backup-cron.sh).
 #
-# One object per UTC day. backup-sa may only create objects, so a same-day
-# re-run cannot overwrite that day's dump; it fails with exit 3 instead.
+# One object per UTC day. The backup key can add objects but not replace or delete them, so a
+# second run on the same day fails (exit 3) instead of overwriting that day's dump.
 #
-# Failure modes:
-#   - postgres container not running  → exit 2, log
-#   - env file unreadable / DB vars    → exit 1, log
-#   - pg_dump or upload fails          → exit 3, log (token expiry, network,
-#                                         quota, or the day's key already exists)
+# Exit codes: 1 env file unreadable or a value missing, 2 no running Postgres container,
+# 3 no `mc` image, or dump or upload failed.
 set -euo pipefail
 
-PROJECT_ID="${PROJECT_ID:-flowitup-folio-prod}"
 ENV_FILE="${ENV_FILE:-/opt/folio/.env}"
-BACKUP_BUCKET="${BACKUP_BUCKET:-${PROJECT_ID}-backups}"
-BACKUP_SA="backup-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+BACKUP_BUCKET="${BACKUP_BUCKET:-flowitup-folio-prod-backups}"
+GCS_HOST="${GCS_HOST:-https://storage.googleapis.com}"
+# `mc`, the S3 client. MinIO deleted its own images from Docker Hub and Quay in September 2026;
+# this is a maintained build of the same tool.
+MC_IMAGE="${MC_IMAGE:-cgr.dev/chainguard/minio-client:latest}"
 
 log() { /usr/bin/logger -t pg-dump -s "$*" 2>&1; }
+value() { /usr/bin/awk -v k="$1=" 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' "$ENV_FILE"; }
 
 [[ -r "$ENV_FILE" ]] || { log "ERROR: $ENV_FILE not readable"; exit 1; }
+DB_USER=$(value POSTGRES_USER) DB_NAME=$(value POSTGRES_DB)
+GCS_KEY=$(value GCS_HMAC_ACCESS_KEY) GCS_SECRET=$(value GCS_HMAC_SECRET_KEY)
+for v in DB_USER DB_NAME GCS_KEY GCS_SECRET; do
+  [[ -n "${!v}" ]] || { log "ERROR: the value for $v is missing from $ENV_FILE"; exit 1; }
+done
+# Exported and passed by name, so that the key never shows up in `ps`.
+export MC_HOST_gcs="${GCS_HOST%%://*}://${GCS_KEY}:${GCS_SECRET}@${GCS_HOST#*://}"
 
-# Source DB connection from rendered .env (avoids hard-coding values).
-POSTGRES_USER=$(/usr/bin/awk -F= '/^POSTGRES_USER=/ {print $2}' "$ENV_FILE")
-POSTGRES_DB=$(/usr/bin/awk -F= '/^POSTGRES_DB=/ {print $2}' "$ENV_FILE")
-[[ -n "$POSTGRES_USER" && -n "$POSTGRES_DB" ]] || \
-  { log "ERROR: POSTGRES_USER/DB missing from $ENV_FILE"; exit 1; }
+# By image, because compose names the container `<project>-db-1`.
+PG=$(/usr/bin/docker ps --filter ancestor=postgres:16-alpine --filter name=db --format '{{.Names}}' | head -n 1)
+[[ -n "$PG" ]] || { log "ERROR: no Postgres container running"; exit 2; }
 
-# Impersonate backup-sa for write to backup bucket. vm-runtime-sa has
-# tokenCreator on backup-sa; backup-sa has objectCreator on the bucket only.
-export CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT="$BACKUP_SA"
-
-# Find postgres container by image ancestor (compose names it `<project>-db-1`,
-# not anything containing "postgres" — so filter on the underlying image).
-PG_CTR=$(/usr/bin/docker ps --filter 'ancestor=postgres:16-alpine' --format '{{.Names}}' | head -1)
-[[ -n "$PG_CTR" ]] || { log "ERROR: no postgres container running"; exit 2; }
-
-DATE=$(date -u +%F)
-KEY="pg-dumps/${DATE}.dump"
-DEST="gs://${BACKUP_BUCKET}/${KEY}"
-
-log "starting dump: $POSTGRES_DB → $DEST (via $PG_CTR, as $BACKUP_SA)"
-
-# pg_dump -Fc = custom format (already internally compressed; no extra gzip needed).
-# Stream stdout → gsutil stdin → no temp file on disk.
-# `set -o pipefail` on `set -e` catches mid-pipe failures.
-# gsutil cp does CRC32 validation built-in; if it returns 0, the object landed.
-# Use `gcloud storage cp` (newer than gsutil) — needs only objects.create on
-# the destination object, doesn't probe with a list call like gsutil does.
-if ! /usr/bin/docker exec "$PG_CTR" pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc \
-     | /usr/bin/gcloud storage cp - "$DEST" 2>&1 >/dev/null; then
-  log "ERROR: dump or upload failed"
-  exit 3
+# Fetch the image here rather than inside `docker run`, so that the log says so if it cannot be had.
+if ! /usr/bin/docker image inspect "$MC_IMAGE" >/dev/null 2>&1; then
+  ERR=$(/usr/bin/docker pull -q "$MC_IMAGE" 2>&1) ||
+    { log "ERROR: cannot download $MC_IMAGE: $(tail -n 1 <<<"$ERR" | cut -c 1-300)"; exit 3; }
 fi
 
-# We don't verify size after upload — backup-sa is append-only (no list/get
-# perms by design, ransomware protection). Validation happens weekly via
-# verify-latest-dump.sh, which runs as vm-runtime-sa with read access.
+KEY="pg-dumps/$(date -u +%F).dump"
+log "starting: $DB_NAME from $PG to gs://$BACKUP_BUCKET/$KEY"
+if ! ERR=$({ /usr/bin/docker exec "$PG" pg_dump -U "$DB_USER" -d "$DB_NAME" -Fc |
+  /usr/bin/docker run --rm -i -e MC_HOST_gcs "$MC_IMAGE" pipe "gcs/$BACKUP_BUCKET/$KEY" >/dev/null; } 2>&1); then
+  log "ERROR: dump or upload failed: $(tail -n 1 <<<"$ERR" | cut -c 1-300)"
+  exit 3
+fi
 log "ok: uploaded $KEY"
