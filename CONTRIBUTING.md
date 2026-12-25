@@ -8,7 +8,10 @@ compose files, and submodule SHA pointers.
 
 - `cd folio-back-end && git checkout -b my-branch` — you're now in a separate repo.
 - Push to the submodule's origin, open a PR there.
-- A merge to `master` in a submodule triggers auto-deploy via CI.
+- A merge to `master` in a submodule releases it and deploys it to production. The label `version:none` on the
+  pull request stops that: use it for docs, tests and CI.
+- No proof, no merge: say in the pull request what you ran and what you saw. In the web app,
+  `scripts/e2e/stack.sh up` starts everything and `npm run test:e2e` runs the browser tests.
 
 ## Schema changes that span BE + FE
 
@@ -19,10 +22,7 @@ requires a **three-phase deploy** to avoid downtime. A naive rename creates
 a 5–10 minute window where the FE sends the old value and the BE rejects it
 with 422.
 
-See the **Enum-value rename runbook** in `docs/deployment-guide.md §7.1` for
-the full three-phase pattern, worked example, checklist, and rollback notes.
-
-The short version:
+Deploy it in three steps, each one live before the next starts:
 
 1. **BE release 1** — add the new enum value, accept BOTH old + new in the API,
    map old→new on read.
