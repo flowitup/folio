@@ -1,89 +1,59 @@
 #!/usr/bin/env bash
-# Phase 7 — weekly verification that latest pg_dump is actually restorable.
-# Runs ON THE VM via cron (Sun 04:00 UTC).
+# Daily proof that the backups work: last night's dump exists, restores into an empty Postgres and
+# holds users, and last night's copy of the files finished. Only then does it call BACKUP_PING_URL.
+# Runs on the prod host from cron at 04:30 UTC (see install-backup-cron.sh).
 #
-# Strategy:
-#   1. Download latest dump from gs://flowitup-folio-prod-backups/pg-dumps/
-#   2. Spin up a sidecar Postgres container on a random port
-#   3. pg_restore into it
-#   4. Run a sanity query (SELECT 1; — schema-agnostic, just proves connection)
-#   5. Tear down sidecar regardless of outcome
+# BACKUP_PING_URL (in the env file, optional) is the address of a "dead man's switch", for example a
+# free check at healthchecks.io with a period of 1 day: it e-mails you when the call does NOT come,
+# so it also notices a server that is down. Without it, a failure is only a line in the log.
 #
-# Failure to restore == backup is corrupt. Logs to journald with tag
-# "backup-verify"; alert policy in phase 8 can later watch for failures.
+# Exit codes: 1 env file unreadable or a value missing, 2 no dump from today, 3 the dump does not
+# restore or is empty, 4 the file copy did not finish today.
 set -euo pipefail
 
-PROJECT_ID="${PROJECT_ID:-flowitup-folio-prod}"
 ENV_FILE="${ENV_FILE:-/opt/folio/.env}"
-BACKUP_BUCKET="${BACKUP_BUCKET:-${PROJECT_ID}-backups}"
-BACKUP_SA="backup-sa@${PROJECT_ID}.iam.gserviceaccount.com"
-WORK_DIR="${WORK_DIR:-/var/lib/folio/restore-test}"
+BACKUP_BUCKET="${BACKUP_BUCKET:-flowitup-folio-prod-backups}"
+GCS_HOST="${GCS_HOST:-https://storage.googleapis.com}"
+MC_IMAGE="${MC_IMAGE:-cgr.dev/chainguard/minio-client:latest}"
 
 log() { /usr/bin/logger -t backup-verify -s "$*" 2>&1; }
+value() { /usr/bin/awk -v k="$1=" 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' "$ENV_FILE"; }
 
-# Read DB name from .env so we restore into the same logical DB.
-POSTGRES_USER=$(/usr/bin/awk -F= '/^POSTGRES_USER=/ {print $2}' "$ENV_FILE")
-POSTGRES_DB=$(/usr/bin/awk -F= '/^POSTGRES_DB=/ {print $2}' "$ENV_FILE")
-[[ -n "$POSTGRES_USER" && -n "$POSTGRES_DB" ]] || { log "ERROR: POSTGRES_USER/DB missing"; exit 1; }
+[[ -r "$ENV_FILE" ]] || { log "ERROR: $ENV_FILE not readable"; exit 1; }
+GCS_KEY=$(value GCS_HMAC_ACCESS_KEY) GCS_SECRET=$(value GCS_HMAC_SECRET_KEY) PING_URL=$(value BACKUP_PING_URL)
+[[ -n "$GCS_KEY" && -n "$GCS_SECRET" ]] || { log "ERROR: the GCS_HMAC values are missing from $ENV_FILE"; exit 1; }
+export MC_HOST_gcs="${GCS_HOST%%://*}://${GCS_KEY}:${GCS_SECRET}@${GCS_HOST#*://}"
+mc() { /usr/bin/docker run --rm -e MC_HOST_gcs "$MC_IMAGE" "$@"; }
 
-# We can READ the bucket only via vm-runtime-sa if it has objectViewer. By
-# default backup-sa is write-only, so we need impersonation OR a one-off
-# objectViewer binding. Use impersonation (consistent w/ pg-dump.sh).
-# NOTE: backup-sa lacks objectViewer per its policy; verify must use a
-# different SA. For now: use vm-runtime-sa's default credentials and rely on
-# the operator granting it transient read via:
-#   gcloud storage buckets add-iam-policy-binding gs://${BACKUP_BUCKET} \
-#     --member=serviceAccount:vm-runtime-sa@... --role=roles/storage.objectViewer
-# Documented in infra/gcp/README.md (phase 7 section).
-unset CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT 2>/dev/null || true
+TODAY=$(date -u +%F)
+KEY="pg-dumps/$TODAY.dump"
+mc stat "gcs/$BACKUP_BUCKET/$KEY" >/dev/null 2>&1 || { log "ERROR: no $KEY in the bucket"; exit 2; }
 
-/usr/bin/install -d -m 700 "$WORK_DIR"
-LATEST_KEY=$(/usr/bin/gsutil ls "gs://${BACKUP_BUCKET}/pg-dumps/" 2>/dev/null | /usr/bin/sort | /usr/bin/tail -1)
-[[ -n "$LATEST_KEY" ]] || { log "ERROR: no dumps found in gs://${BACKUP_BUCKET}/pg-dumps/"; exit 2; }
-
-LOCAL_DUMP="${WORK_DIR}/$(/usr/bin/basename "$LATEST_KEY")"
-log "downloading $LATEST_KEY → $LOCAL_DUMP"
-/usr/bin/gsutil -q cp "$LATEST_KEY" "$LOCAL_DUMP"
-
-# Sidecar container — random suffix to avoid name conflicts on overlap.
-SUFFIX=$(/usr/bin/od -An -tx1 -N4 /dev/urandom | /usr/bin/tr -d ' ')
-SIDE_NAME="folio-restore-test-${SUFFIX}"
-SIDE_PORT=55432  # arbitrary, on 127.0.0.1, container-only
-
-cleanup() {
-  /usr/bin/docker rm -f "$SIDE_NAME" >/dev/null 2>&1 || true
-  /usr/bin/rm -f "$LOCAL_DUMP"
-}
-trap cleanup EXIT
-
-log "starting sidecar: $SIDE_NAME"
-/usr/bin/docker run -d --rm \
-  --name "$SIDE_NAME" \
-  -e POSTGRES_USER="$POSTGRES_USER" \
-  -e POSTGRES_PASSWORD="verify-only-$(/usr/bin/od -An -tx1 -N8 /dev/urandom | /usr/bin/tr -d ' ')" \
-  -e POSTGRES_DB="$POSTGRES_DB" \
-  -p "127.0.0.1:${SIDE_PORT}:5432" \
-  postgres:16-alpine >/dev/null
-
-# Wait for ready (max 30s).
-for _ in $(seq 1 30); do
-  if /usr/bin/docker exec "$SIDE_NAME" pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null 2>&1; then
-    break
-  fi
+# A throwaway Postgres with no network and no port; --rm also drops its data.
+SIDE="folio-restore-test-$$"
+trap '/usr/bin/docker rm -f -v "$SIDE" >/dev/null 2>&1 || true' EXIT
+/usr/bin/docker run -d --rm --name "$SIDE" --network none --memory 768m \
+  -e POSTGRES_PASSWORD=restore-test postgres:16-alpine >/dev/null
+for _ in $(seq 60); do
+  # Over TCP: during its first start Postgres answers on its socket before it is really up.
+  /usr/bin/docker exec "$SIDE" pg_isready -q -h 127.0.0.1 -U postgres && break
   sleep 1
 done
 
-# Restore.
-log "restoring into $SIDE_NAME"
-if ! /usr/bin/docker exec -i "$SIDE_NAME" pg_restore \
-       --clean --if-exists --no-owner --no-privileges \
-       -U "$POSTGRES_USER" -d "$POSTGRES_DB" < "$LOCAL_DUMP"; then
-  log "ERROR: pg_restore failed — backup is unusable"
+if ! ERR=$({ mc cat "gcs/$BACKUP_BUCKET/$KEY" |
+  /usr/bin/docker exec -i "$SIDE" pg_restore -U postgres -d postgres --no-owner --no-acl --exit-on-error; } 2>&1); then
+  log "ERROR: $KEY does not restore: $(tail -n 1 <<<"$ERR" | cut -c 1-300)"
   exit 3
 fi
+count() { /usr/bin/docker exec "$SIDE" psql -U postgres -tAc "select count(*) from $1" 2>/dev/null || echo 0; }
+USERS=$(count users) INVOICES=$(count invoices)
+[[ "$USERS" -gt 0 ]] || { log "ERROR: $KEY restores, but holds no users"; exit 3; }
 
-# Sanity query — just proves DB is queryable post-restore.
-ROW=$(/usr/bin/docker exec "$SIDE_NAME" psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc 'SELECT 1;' 2>/dev/null || true)
-[[ "$ROW" == "1" ]] || { log "ERROR: post-restore SELECT 1 failed (got: $ROW)"; exit 4; }
+COPIES=$(/usr/bin/journalctl -t minio-mirror --since "$TODAY 00:00:00 UTC" -o cat --no-pager | grep -c '^ok: ' || true)
+if [[ "$COPIES" -eq 0 ]]; then
+  log "ERROR: the file copy (minio-mirror) did not finish today"
+  exit 4
+fi
 
-log "ok: $LATEST_KEY restored cleanly into sidecar"
+[[ -z "$PING_URL" ]] || /usr/bin/curl -fsS -m 20 --retry 3 -o /dev/null "$PING_URL" || log "warning: BACKUP_PING_URL did not answer"
+log "ok: $KEY restores ($USERS users, $INVOICES expenses) and the files are copied"

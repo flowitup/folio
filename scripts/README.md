@@ -205,100 +205,79 @@ Exit codes: `2` invalid service or malformed SHA; `1` missing argument, no
 previous tag found, or any failed step (`gcloud`, pull, `up`, health-wait);
 `0` on success.
 
-## backup/install-backup-cron.sh
+## backup/
 
-Installs the cron schedule and logrotate config for the three backup
-scripts below and the deleted-files janitor. Run manually as root on the prod host (once, or again to
-update) — unlike the deploy scripts, this is **not** synced automatically
-by the GitHub Actions workflows, so `scripts/backup/*.sh` must be copied to
-`/opt/folio/scripts/backup/` on the host by hand first.
+Jobs that cron runs on the prod host. A deploy never syncs this folder: the host only changes when
+someone runs the installer there.
+
+| Script | When (UTC) | What it does |
+|---|---|---|
+| `pg-dump.sh` | 03:00 | Dumps the database to `pg-dumps/<date>.dump` in the backup bucket |
+| `minio-mirror.sh` | 03:30 | Copies the uploaded files to `minio-mirror/` in the same bucket |
+| `verify-latest-dump.sh` | 04:30 | Restores last night's dump into a throwaway Postgres and checks that the file copy finished |
+| `purge-deleted-files.sh` | 02:30, optional | Erases for good what users deleted more than 30 days ago |
+| `send-reminders.sh` | every 15 min, optional | Pushes the scheduled reminders to users' phones |
+
+### Install or update
 
 ```bash
-/opt/folio/scripts/backup/install-backup-cron.sh   # as root
+scp -r scripts/backup root@<prod-host>:/root/folio-backup-scripts
+ssh root@<prod-host> /root/folio-backup-scripts/install-backup-cron.sh   # the three backup jobs
 ```
 
-Writes `/etc/cron.d/folio-backups` (`pg-dump.sh` daily 03:00,
-`minio-mirror.sh` daily 03:30, `verify-latest-dump.sh` Sundays 04:00,
-`purge-deleted-files.sh` daily 02:30 — host time, which is UTC on the prod host) and a matching
-`/etc/logrotate.d/folio-backups` for `/var/log/folio/*.log`.
+Add `--with-reminders` and `--with-purge` for the two optional jobs. The cron file
+(`/etc/cron.d/folio-backups`) holds exactly what the last run asked for, so leaving an option out stops
+that job. The previous cron file is kept in `/root`.
 
-Exit codes: `1` not run as root, `2` one of the four scripts is
-missing or not executable at `/opt/folio/scripts/backup/`, `0` on success.
+### Know when a backup fails
 
-## backup/purge-deleted-files.sh
+A failed job is only a line in the log unless `BACKUP_PING_URL` is set in `/opt/folio/.env`. Put the
+address of a "dead man's switch" there, for example a free check at healthchecks.io with a period of one
+day and a grace of three hours. `verify-latest-dump.sh` calls it only when the dump restores and the
+files are copied, and the service e-mails you when the call does not come. A server that is down is
+noticed the same way.
 
-Daily janitor. Deleting a document, photo/video or analysis in the app only
-hides it (soft delete); this job erases the rows and their MinIO objects
-(original, thumbnail/poster) once they have been deleted for
-`RETENTION_DAYS` (default 30), plus presigned document uploads that were
-never confirmed (no row owns the object) once a day old. It runs `scripts/purge_soft_deleted_files.py`
-inside the running `api` container (`docker compose exec -T -e PYTHONPATH=/app api`, so the
-repo-root modules such as `wiring` import), before the
-03:30 mirror so erased files also leave the GCS copy. Env vars:
-`RETENTION_DAYS`, `COMPOSE_DIR` (default `/opt/folio`), `ENV_FILE`.
+By hand:
 
-Exit codes: `2` api container not running, `3` the janitor failed, `0` on success.
+```bash
+journalctl -t pg-dump -t minio-mirror -t backup-verify --since -3days | grep -E 'ok:|ERROR|ABORT'
+```
 
-## backup/pg-dump.sh
+### Good to know
 
-Nightly Postgres logical dump (`pg_dump -Fc`, custom format) streamed
-straight to GCS, with no temp file on disk. The upload impersonates
-`backup-sa` (`CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT`), which is meant to
-hold only object-create on the bucket: the upload identity can't list, read
-or delete earlier dumps, and a same-day re-run can't overwrite that day's key
-either.
+- The host has no `gcloud`. The uploads use `mc`, an S3 client, in a throwaway container, with the key
+  pair `GCS_HMAC_ACCESS_KEY` / `GCS_HMAC_SECRET_KEY` from `/opt/folio/.env`.
+- MinIO deleted its own images from Docker Hub and Quay in September 2026. The scripts use a maintained
+  build of the same client, `cgr.dev/chainguard/minio-client`; `MC_IMAGE` overrides it. The weekly
+  clean-up of unused images on the host removes it, and the next run downloads it again.
+- One dump per day: the key can add objects but not replace or delete them, so a second `pg-dump.sh` on
+  the same day fails. That is expected.
+- `minio-mirror.sh` stops with `ABORT` when the number of files drops by more than 5% since the last
+  good run, so that an emptied MinIO never reaches the backup. After a real clean-up, delete
+  `/var/lib/folio/last-mc-count` and run it again.
+- To restore for real, download a dump from the bucket and run
+  `pg_restore --clean --if-exists --no-owner -d <database>`; `verify-latest-dump.sh` shows the steps.
 
-This does not protect backups from a compromised host: the host's credential
-can mint `backup-sa` tokens, `verify-latest-dump.sh` reads the bucket from the
-host, and `minio-mirror.sh` uses `backup-sa` HMAC keys stored in
-`/opt/folio/.env`.
+### purge-deleted-files.sh
 
-Runs on the prod host from cron (installed by `install-backup-cron.sh`).
+Deleting a document, photo, video or analysis in the app only hides it. This job erases the rows and
+their files once they have been deleted for `RETENTION_DAYS` (default 30), plus uploads that were
+never confirmed, once a day old. It runs `scripts/purge_soft_deleted_files.py` in the `api` container,
+before the 03:30 copy.
 
-Env vars: `PROJECT_ID` (default `flowitup-folio-prod`), `ENV_FILE` (default
-`/opt/folio/.env`, source of `POSTGRES_USER`/`POSTGRES_DB`), `BACKUP_BUCKET`
-(default `<PROJECT_ID>-backups`).
+### send-reminders.sh
 
-Exit codes: `1` env file unreadable or DB vars missing, `2` no running
-Postgres container found, `3` dump or upload failed, `0` success.
+Runs `scripts/send_scheduled_reminders.py` in the `api` container, which reads the Paris clock:
 
-## backup/minio-mirror.sh
+- managers: "no attendance logged today", 19:30 to 22:00 on working days, for sites that logged
+  attendance in the last 7 days and have nothing for today;
+- company admins: overdue invoices, Mondays 09:00 to 18:00;
+- company admins: the summary of the month just ended, on the 1st, 09:00 to 18:00.
 
-Nightly MinIO → GCS mirror via a throwaway `minio/mc` container (S3-to-S3
-directly, no disk staging). Refuses to mirror if the source object count
-drops by more than 5 % (100 − `DROP_THRESHOLD_PCT`) versus the last
-successful run, to stop a wiped or corrupted MinIO from propagating into the
-backup. It never passes `--remove`, so nothing is deleted from the
-destination; changed objects are overwritten (`--overwrite`), and older
-versions survive only through bucket versioning. Runs on the prod host via
-cron, installed by `install-backup-cron.sh`.
+Every send is recorded, so a person gets a reminder once and at most one push a day. To see what would
+be sent without sending anything:
 
-Env vars: `PROJECT_ID`, `ENV_FILE` (default `/opt/folio/.env`, source of the
-S3/GCS HMAC credentials), `BACKUP_BUCKET`, `LAST_COUNT_FILE` (default
-`/var/lib/folio/last-mc-count`), `DROP_THRESHOLD_PCT` (default `95` — abort
-if the source count falls below `last * 95 / 100`).
-
-Exit codes: `1` env file or required vars missing; `3` drift guard aborted
-the run; `4` mirror failed mid-run; `0` success. If the source listing fails
-(MinIO down, wrong keys, `minio/mc` image pull fails), the script exits with
-`mc`'s or docker's own status (usually `1`, or `125` from docker) before
-writing any log line.
-
-## backup/verify-latest-dump.sh
-
-Weekly restore test: downloads the latest `pg-dump.sh` output, restores it
-into a throwaway `postgres:16-alpine` sidecar on `127.0.0.1:55432` (the port
-is fixed; the container name has a random suffix), then runs `SELECT 1`. That
-proves the dump restores and the database answers, not that any particular
-table is intact. The sidecar and the local copy are removed whatever the
-outcome. Runs on the prod host via cron, installed by
-`install-backup-cron.sh`.
-
-Env vars: `PROJECT_ID`, `ENV_FILE` (default `/opt/folio/.env`, source of
-`POSTGRES_USER`/`POSTGRES_DB`), `BACKUP_BUCKET`, `WORK_DIR` (default
-`/var/lib/folio/restore-test`).
-
-Exit codes: `1` required vars missing, no dump in the bucket or bucket
-unreadable (silent: `gsutil`'s stderr is discarded), or download failed;
-`2` env file unreadable; `3` `pg_restore` failed; `4` post-restore
-`SELECT 1` failed; `125` sidecar container failed to start; `0` success.
+```bash
+cd /opt/folio && docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env \
+  exec -T -e PYTHONPATH=/app api python scripts/send_scheduled_reminders.py --dry-run
+```
